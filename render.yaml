@@ -1,0 +1,23 @@
+# Render Blueprint: one always-on web service with a persistent disk for the SQLite database.
+# Free instances sleep when idle and cannot sync in the background, so this uses the Starter plan.
+services:
+  - type: web
+    name: garmin-personal-sync
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false            # you choose it when creating the Blueprint (12+ characters)
+      - key: ENCRYPTION_KEY
+        generateValue: true    # Render creates a random 256-bit key; nobody needs to see it
+      - key: MCP_TOKEN
+        generateValue: true    # secret part of the connector URL; shown in /settings after login
+      - key: TZ_NAME
+        value: Asia/Jerusalem
+      - key: SYNC_INTERVAL_MINUTES
+        value: "5"
