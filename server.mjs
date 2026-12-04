@@ -1,5 +1,3 @@
-// Garmin Personal API sync server for 'המאמן של אסף' (single-file build of src/, no dependencies). Run: node server.mjs
-
 // src/config.js
 function loadConfig(env = process.env) {
   const num = (v, d) => v === void 0 || v === "" ? d : Number(v);
@@ -580,8 +578,8 @@ $('#loginForm').addEventListener('submit', async (e) => { e.preventDefault(); co
 $('#keyForm').addEventListener('submit', async (e) => { e.preventDefault(); const r = await api('/api/settings/key', { method: 'POST', body: { key: $('#key').value } }); $('#key').value = ''; set($('#keyMsg'), r.status === 200 ? '\u05D4\u05DE\u05E4\u05EA\u05D7 \u05E0\u05E9\u05DE\u05E8 \u05DE\u05D5\u05E6\u05E4\u05DF. \u05E2\u05DB\u05E9\u05D9\u05D5 \u05DC\u05D7\u05E5 "\u05D1\u05D3\u05D5\u05E7 \u05D7\u05D9\u05D1\u05D5\u05E8".' : (r.data.error || '\u05D4\u05E9\u05DE\u05D9\u05E8\u05D4 \u05E0\u05DB\u05E9\u05DC\u05D4'), r.status === 200 ? 'ok' : 'bad'); load(); });
 $('#delKey').addEventListener('click', async () => { const b = $('#delKey'); if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = '\u05D1\u05D8\u05D5\u05D7? \u05DC\u05D7\u05E5 \u05E9\u05D5\u05D1'; return; } b.dataset.sure = ''; b.textContent = '\u05DE\u05D7\u05E7 \u05DE\u05E4\u05EA\u05D7'; const r = await api('/api/settings/key', { method: 'DELETE', body: {} }); set($('#keyMsg'), r.status === 200 ? '\u05D4\u05DE\u05E4\u05EA\u05D7 \u05E0\u05DE\u05D7\u05E7. \u05D4\u05E1\u05E0\u05DB\u05E8\u05D5\u05DF \u05D9\u05D9\u05E2\u05E6\u05E8.' : (r.data.error || '\u05D4\u05DE\u05D7\u05D9\u05E7\u05D4 \u05E0\u05DB\u05E9\u05DC\u05D4'), r.status === 200 ? 'ok' : 'bad'); load(); });
 $('#test').addEventListener('click', async () => { const b = $('#test'); b.disabled = true; set($('#testMsg'), '\u05D1\u05D5\u05D3\u05E7 \u05DE\u05D5\u05DC Garmin\u2026'); const r = await api('/api/settings/test', { method: 'POST', body: {} }); b.disabled = false;
-  if (r.data.ok) set($('#testMsg'), '\u05D4\u05D7\u05D9\u05D1\u05D5\u05E8 \u05E2\u05D5\u05D1\u05D3. Garmin \u05D4\u05D7\u05D6\u05D9\u05E8 \u05D8\u05D5\u05E7\u05DF \u05D1\u05EA\u05D5\u05E7\u05E3 \u05E2\u05D3 ' + fmt(r.data.token && r.data.token.valid_until) + ' \u05D5\u05E0\u05EA\u05D5\u05E0\u05D9 \u05E4\u05E8\u05D5\u05E4\u05D9\u05DC (' + r.data.fields + ' \u05E9\u05D3\u05D5\u05EA).', 'ok');
-  else set($('#testMsg'), (r.data.code === 'auth' ? 'Garmin \u05D3\u05D7\u05D4 \u05D0\u05EA \u05D4\u05DE\u05E4\u05EA\u05D7. \u05D9\u05D9\u05EA\u05DB\u05DF \u05E9\u05D4\u05D5\u05D0 \u05E0\u05DE\u05D7\u05E7 \u05D0\u05D5 \u05E4\u05D2 \u05EA\u05D5\u05E7\u05E3.' : r.data.code === 'not_configured' ? '\u05E2\u05D5\u05D3 \u05D0\u05D9\u05DF \u05DE\u05E4\u05EA\u05D7.' : r.data.code === 'network' ? '\u05D4\u05E9\u05E8\u05EA \u05DC\u05D0 \u05DE\u05E6\u05DC\u05D9\u05D7 \u05DC\u05D4\u05D2\u05D9\u05E2 \u05DC-Garmin.' : '\u05D4\u05D1\u05D3\u05D9\u05E7\u05D4 \u05E0\u05DB\u05E9\u05DC\u05D4.') + (r.data.status ? ' (HTTP ' + r.data.status + ')' : ''), 'bad'); load(); });
+  if (r.data.ok) set($('#testMsg'), '\u05D4\u05D7\u05D9\u05D1\u05D5\u05E8 \u05E2\u05D5\u05D1\u05D3. Garmin \u05D4\u05D7\u05D6\u05D9\u05E8 \u05D8\u05D5\u05E7\u05DF \u05D1\u05EA\u05D5\u05E7\u05E3 \u05E2\u05D3 ' + fmt(r.data.token && r.data.token.valid_until) + ' \u05D5\u05E0\u05EA\u05D5\u05E0\u05D9\u05DD \u05D0\u05DE\u05D9\u05EA\u05D9\u05D9\u05DD (' + (r.data.via === 'profile' ? '\u05D4\u05D2\u05D3\u05E8\u05D5\u05EA \u05E4\u05E8\u05D5\u05E4\u05D9\u05DC' : '\u05E1\u05D9\u05DB\u05D5\u05DD \u05D9\u05D5\u05DE\u05D9') + ', ' + r.data.fields + ' \u05E9\u05D3\u05D5\u05EA).', 'ok');
+  else set($('#testMsg'), (r.data.code === 'auth' ? 'Garmin \u05D3\u05D7\u05D4 \u05D0\u05EA \u05D4\u05DE\u05E4\u05EA\u05D7. \u05D9\u05D9\u05EA\u05DB\u05DF \u05E9\u05D4\u05D5\u05D0 \u05E0\u05DE\u05D7\u05E7 \u05D0\u05D5 \u05E4\u05D2 \u05EA\u05D5\u05E7\u05E3.' : r.data.code === 'not_configured' ? '\u05E2\u05D5\u05D3 \u05D0\u05D9\u05DF \u05DE\u05E4\u05EA\u05D7.' : r.data.code === 'network' ? '\u05D4\u05E9\u05E8\u05EA \u05DC\u05D0 \u05DE\u05E6\u05DC\u05D9\u05D7 \u05DC\u05D4\u05D2\u05D9\u05E2 \u05DC-Garmin.' : '\u05D4\u05D1\u05D3\u05D9\u05E7\u05D4 \u05E0\u05DB\u05E9\u05DC\u05D4.') + (r.data.status ? ' (HTTP ' + r.data.status + ')' : '') + (r.data.step === 'token' ? ' \xB7 \u05E9\u05DC\u05D1: \u05E7\u05D1\u05DC\u05EA \u05D8\u05D5\u05E7\u05DF' : r.data.step === 'data' ? ' \xB7 \u05D4\u05D8\u05D5\u05E7\u05DF \u05D4\u05EA\u05E7\u05D1\u05DC, \u05E7\u05E8\u05D9\u05D0\u05EA \u05D4\u05E0\u05EA\u05D5\u05E0\u05D9\u05DD \u05E0\u05DB\u05E9\u05DC\u05D4' : '') + (r.data.error ? ' \xB7 ' + r.data.error : ''), 'bad'); load(); });
 $('#syncNow').addEventListener('click', async () => { const b = $('#syncNow'); b.disabled = true; set($('#syncMsg'), '\u05DE\u05E1\u05E0\u05DB\u05E8\u05DF\u2026'); const r = await api('/api/sync', { method: 'POST', body: {} }); b.disabled = false;
   const d = r.data || {}; set($('#syncMsg'), d.status === 'busy' ? '\u05DB\u05D1\u05E8 \u05E8\u05E5 \u05E1\u05E0\u05DB\u05E8\u05D5\u05DF.' : (ST[d.status] || d.status || '\u05D4\u05E1\u05EA\u05D9\u05D9\u05DD') + (d.requests !== undefined ? ' \xB7 ' + d.requests + ' \u05D1\u05E7\u05E9\u05D5\u05EA, ' + d.changed + ' \u05E2\u05D3\u05DB\u05D5\u05E0\u05D9\u05DD' : '') + (d.error ? ' \xB7 ' + d.error : ''), d.status === 'ok' ? 'ok' : d.status === 'partial' ? '' : 'bad'); load(); });
 $('#copyConn').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#conn').value); set($('#connMsg'), '\u05D4\u05D5\u05E2\u05EA\u05E7.', 'ok'); } catch (e) { $('#conn').select(); set($('#connMsg'), '\u05E1\u05DE\u05DF \u05D5\u05D4\u05E2\u05EA\u05E7 \u05D9\u05D3\u05E0\u05D9\u05EA.'); } });
@@ -749,11 +747,22 @@ function createApp(cfg2, { fetchImpl = fetch, now = () => Date.now(), log = cons
       if (p === "/api/settings/test" && m === "POST") {
         try {
           await garmin.token({ force: true });
-          const prof = await garmin.get("/userprofile-service/userprofile/settings");
-          return send(res, 200, { ok: true, token: garmin.tokenInfo(), fields: prof && typeof prof === "object" ? Object.keys(prof).length : 0 });
         } catch (e) {
-          return send(res, 200, { ok: false, code: e.code || "error", status: e.status || null, error: e.message });
+          log("[test] token failed: " + e.message);
+          return send(res, 200, { ok: false, step: "token", code: e.code || "error", status: e.status || null, error: e.message });
         }
+        const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), tries = [];
+        for (const [name, path, params] of [["profile", "/userprofile-service/userprofile/settings"], ["daily_summaries", "/usersummary-service/v2/dailysummaries", { startDate: today, endDate: today }]]) {
+          try {
+            const d = await garmin.get(path, params);
+            return send(res, 200, { ok: true, token: garmin.tokenInfo(), via: name, fields: d && typeof d === "object" ? Object.keys(d).length : 0, earlier_failures: tries });
+          } catch (e) {
+            log("[test] " + name + " failed: " + e.message);
+            tries.push({ via: name, code: e.code || "error", status: e.status || null, error: e.message });
+          }
+        }
+        const last = tries[tries.length - 1];
+        return send(res, 200, { ok: false, step: "data", token_ok: true, ...last, tries });
       }
       return send(res, 404, { error: "not found" });
     } catch (e) {
