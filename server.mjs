@@ -31,7 +31,7 @@ function loadConfig(env = process.env) {
 }
 
 // src/app.js
-import http from "node:http";
+import http2 from "node:http";
 import { randomBytes as randomBytes2 } from "node:crypto";
 
 // src/crypto.js
@@ -149,6 +149,27 @@ function openDb(path) {
 }
 
 // src/garmin.js
+import https from "node:https";
+import http from "node:http";
+function plainFetch(url, { method = "GET", headers = {}, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url), mod = u.protocol === "http:" ? http : https;
+    const h = { "User-Agent": "garmin-personal-sync/1.0", ...headers };
+    if (method === "POST") h["Content-Length"] = "0";
+    const req = mod.request(u, { method, headers: h, signal }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const hd = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v != null) hd.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+        resolve(new Response([204, 304].includes(res.statusCode) ? null : Buffer.concat(chunks), { status: res.statusCode, headers: hd }));
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
 var TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
 var RENEW_WINDOW_MS = 60 * 60 * 1e3;
 var ENDPOINTS = [
@@ -192,7 +213,7 @@ function jwtExp(token) {
     throw new GarminError("The token endpoint did not return a JWT with an exp claim", { code: "bad_token" });
   }
 }
-function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = fetch, now = () => Date.now() }) {
+function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = plainFetch, now = () => Date.now() }) {
   const redact = (s) => {
     const k = getKey();
     let out = String(s ?? "");
@@ -588,7 +609,7 @@ load(); setInterval(() => { if (!$('#panel').hidden) load(); }, 60000);
 })();`;
 
 // src/app.js
-function createApp(cfg2, { fetchImpl = fetch, now = () => Date.now(), log = console.log } = {}) {
+function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log = console.log } = {}) {
   if (cfg2.problems?.length) throw new Error("Configuration problems: " + cfg2.problems.join("; "));
   const db = openDb(cfg2.dbPath);
   const vault = makeVault(cfg2.encryptionKey);
@@ -683,7 +704,7 @@ function createApp(cfg2, { fetchImpl = fetch, now = () => Date.now(), log = cons
     req.on("error", reject);
   });
   const jsonOnly = (req) => (req.headers["content-type"] || "").startsWith("application/json");
-  const server = http.createServer(async (req, res) => {
+  const server = http2.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const p = url.pathname, m = req.method;
     try {
