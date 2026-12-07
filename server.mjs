@@ -251,7 +251,11 @@ function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = p
     const cached = db.getKv("bearer");
     if (!force && cached && cached.fp === fp && cached.exp * 1e3 - now() > RENEW_WINDOW_MS) return vault.decrypt(cached.enc);
     const res = await call(baseUrl + TOKEN_PATH, { method: "POST", headers: { Accept: "*/*", Authorization: `ApiKey ${key}` } });
-    if (!res.ok) throw await fail("POST", TOKEN_PATH, res);
+    if (!res.ok) {
+      const err = await fail("POST", TOKEN_PATH, res);
+      if (err.code === "http") err.code = "token";
+      throw err;
+    }
     const text = (await res.text()).trim();
     const exp = jwtExp(text);
     db.setKv("bearer", { fp, enc: vault.encrypt(text), exp, obtained_at: new Date(now()).toISOString() });
@@ -404,7 +408,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
             await exec(job, ctx);
           } catch (e) {
             if (!(e instanceof GarminError)) throw e;
-            if (e.code === "rate_limited" || e.code === "auth" || e.code === "not_configured") {
+            if (e.code === "rate_limited" || e.code === "auth" || e.code === "not_configured" || e.code === "token") {
               stopErr = e;
               break;
             }
@@ -417,7 +421,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
             const det = await garmin.get(ACTIVITY_DETAIL(id));
             if (db.upsert("activity_detail", id, null, det, latestMeasurement(det, now()))) ctx.changed++;
           } catch (e) {
-            if (e instanceof GarminError && (e.code === "rate_limited" || e.code === "auth")) {
+            if (e instanceof GarminError && (e.code === "rate_limited" || e.code === "auth" || e.code === "token")) {
               stopErr = e;
               break;
             }
@@ -491,6 +495,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
 var TOOLS = [
   { name: "garmin_personal_status", description: "Status of the Garmin Personal API sync: key configured (never the key), token validity, last and next sync, errors, per-endpoint last fetch and latest measurement time.", inputSchema: { type: "object", properties: {} } },
   { name: "garmin_personal_sync_now", description: "Run a sync with Garmin immediately (manual refresh). Returns what was fetched and changed.", inputSchema: { type: "object", properties: {} } },
+  { name: "garmin_personal_test", description: "Live connection test: asks Garmin for a fresh token with the saved key, compares with a fake-key probe, then reads one data endpoint. Never returns the key.", inputSchema: { type: "object", properties: {} } },
   { name: "garmin_personal_endpoints", description: "List the Garmin data types this server syncs, with Hebrew names.", inputSchema: { type: "object", properties: {} } },
   {
     name: "garmin_personal_get",
@@ -498,10 +503,11 @@ var TOOLS = [
     inputSchema: { type: "object", properties: { endpoint: { type: "string", enum: [...ENDPOINTS.map((e) => e.id), "activity_detail"] }, from: { type: "string", description: "YYYY-MM-DD" }, to: { type: "string", description: "YYYY-MM-DD" }, limit: { type: "integer", minimum: 1, maximum: 200 } }, required: ["endpoint"] }
   }
 ];
-function makeMcp({ status, syncNow, db }) {
+function makeMcp({ status, syncNow, testConn, db }) {
   const tools = {
     garmin_personal_status: async () => status(),
     garmin_personal_sync_now: async () => syncNow(),
+    garmin_personal_test: async () => testConn ? testConn() : { ok: false, error: "not available" },
     garmin_personal_endpoints: async () => ({ endpoints: ENDPOINTS.map((e) => ({ id: e.id, name_he: e.he, every: e.tier })) }),
     garmin_personal_get: async (a) => {
       if (!a || typeof a.endpoint !== "string") throw Object.assign(new Error("endpoint is required"), { rpc: -32602 });
@@ -657,7 +663,34 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     };
   }
   const syncNow = () => sync.runOnce("manual");
-  const mcp = makeMcp({ status, syncNow, db });
+  async function testConn() {
+    try {
+      await garmin.token({ force: true });
+    } catch (e) {
+      log("[test] token failed: " + e.message);
+      let probe = null;
+      try {
+        probe = await garmin.probeFakeKey();
+        log("[test] fake-key probe: HTTP " + probe.status);
+      } catch (pe) {
+        probe = { error: pe.message };
+      }
+      return { ok: false, step: "token", code: e.code || "error", status: e.status || null, error: e.message, fake_key_probe: probe };
+    }
+    const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), tries = [];
+    for (const [name, path, params] of [["profile", "/userprofile-service/userprofile/settings"], ["daily_summaries", "/usersummary-service/v2/dailysummaries", { startDate: today, endDate: today }]]) {
+      try {
+        const d = await garmin.get(path, params);
+        return { ok: true, token: garmin.tokenInfo(), via: name, fields: d && typeof d === "object" ? Object.keys(d).length : 0, earlier_failures: tries };
+      } catch (e) {
+        log("[test] " + name + " failed: " + e.message);
+        tries.push({ via: name, code: e.code || "error", status: e.status || null, error: e.message });
+      }
+    }
+    const last = tries[tries.length - 1];
+    return { ok: false, step: "data", token_ok: true, ...last, tries };
+  }
+  const mcp = makeMcp({ status, syncNow, testConn, db });
   const mcpSlug = cfg2.mcpToken ? cfg2.mcpToken.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
   const sessions = /* @__PURE__ */ new Map(), attempts = /* @__PURE__ */ new Map();
   const newSession = () => {
@@ -775,33 +808,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
         garmin.forgetToken();
         return send(res, 200, { ok: true });
       }
-      if (p === "/api/settings/test" && m === "POST") {
-        try {
-          await garmin.token({ force: true });
-        } catch (e) {
-          log("[test] token failed: " + e.message);
-          let probe = null;
-          try {
-            probe = await garmin.probeFakeKey();
-            log("[test] fake-key probe: HTTP " + probe.status);
-          } catch (pe) {
-            probe = { error: pe.message };
-          }
-          return send(res, 200, { ok: false, step: "token", code: e.code || "error", status: e.status || null, error: e.message, fake_key_probe: probe });
-        }
-        const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), tries = [];
-        for (const [name, path, params] of [["profile", "/userprofile-service/userprofile/settings"], ["daily_summaries", "/usersummary-service/v2/dailysummaries", { startDate: today, endDate: today }]]) {
-          try {
-            const d = await garmin.get(path, params);
-            return send(res, 200, { ok: true, token: garmin.tokenInfo(), via: name, fields: d && typeof d === "object" ? Object.keys(d).length : 0, earlier_failures: tries });
-          } catch (e) {
-            log("[test] " + name + " failed: " + e.message);
-            tries.push({ via: name, code: e.code || "error", status: e.status || null, error: e.message });
-          }
-        }
-        const last = tries[tries.length - 1];
-        return send(res, 200, { ok: false, step: "data", token_ok: true, ...last, tries });
-      }
+      if (p === "/api/settings/test" && m === "POST") return send(res, 200, await testConn());
       return send(res, 404, { error: "not found" });
     } catch (e) {
       log("[http] " + (e.code || "") + " " + e.message);
