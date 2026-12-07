@@ -17,7 +17,11 @@ function loadConfig(env = process.env) {
     // secret path segment for the Claude connector: /mcp/<MCP_TOKEN>
     cookieSecure: env.COOKIE_SECURE !== "false",
     syncIntervalMin: Math.max(5, num(env.SYNC_INTERVAL_MINUTES, 5)),
-    // never faster than 5 minutes
+    // never faster than 5 minutes; used only when SYNC_TIMES is empty
+    // Fixed local times for automatic syncs (default: 4 a day). Empty string = old interval mode.
+    syncTimes: (env.SYNC_TIMES ?? "06:45,11:45,16:45,20:45").split(",").map((x) => x.trim()).filter((x) => /^([01]\d|2[0-3]):[0-5]\d$/.test(x)).sort(),
+    // Minimum minutes between token requests after a failed one (protects Garmin's token quota)
+    tokenRetryMin: Math.max(5, num(env.TOKEN_RETRY_MINUTES, 20)),
     autoStart: env.SYNC_AUTOSTART !== "false",
     requestTimeoutMs: num(env.GARMIN_TIMEOUT_MS, 3e4)
   };
@@ -213,7 +217,7 @@ function jwtExp(token) {
     throw new GarminError("The token endpoint did not return a JWT with an exp claim", { code: "bad_token" });
   }
 }
-function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = plainFetch, now = () => Date.now() }) {
+function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, tokenRetryMin = 20, fetchImpl = plainFetch, now = () => Date.now() }) {
   const redact = (s) => {
     const k = getKey();
     let out = String(s ?? "");
@@ -250,12 +254,25 @@ function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = p
     const fp = fingerprint(baseUrl + "\0" + key);
     const cached = db.getKv("bearer");
     if (!force && cached && cached.fp === fp && cached.exp * 1e3 - now() > RENEW_WINDOW_MS) return vault.decrypt(cached.enc);
-    const res = await call(baseUrl + TOKEN_PATH, { method: "POST", headers: { Accept: "*/*", Authorization: `ApiKey ${key}` } });
+    const lastFail = db.getKv("token_fail");
+    if (lastFail && lastFail.fp === fp && now() - Date.parse(lastFail.at) < tokenRetryMin * 6e4) {
+      const wait = Math.ceil((tokenRetryMin * 6e4 - (now() - Date.parse(lastFail.at))) / 6e4);
+      throw new GarminError(`Token request skipped: the last one failed ${Math.round((now() - Date.parse(lastFail.at)) / 6e4)} min ago (${lastFail.message}). Next try allowed in ${wait} min.`, { code: "token_wait" });
+    }
+    let res;
+    try {
+      res = await call(baseUrl + TOKEN_PATH, { method: "POST", headers: { Accept: "*/*", Authorization: `ApiKey ${key}` } });
+    } catch (e) {
+      db.setKv("token_fail", { fp, at: new Date(now()).toISOString(), message: String(e.message).slice(0, 160) });
+      throw e;
+    }
     if (!res.ok) {
       const err = await fail("POST", TOKEN_PATH, res);
       if (err.code === "http") err.code = "token";
+      db.setKv("token_fail", { fp, at: new Date(now()).toISOString(), message: `HTTP ${res.status}` });
       throw err;
     }
+    db.delKv("token_fail");
     const text = (await res.text()).trim();
     const exp = jwtExp(text);
     db.setKv("bearer", { fp, enc: vault.encrypt(text), exp, obtained_at: new Date(now()).toISOString() });
@@ -288,8 +305,9 @@ function makeGarmin({ baseUrl, getKey, vault, db, timeoutMs = 3e4, fetchImpl = p
     const c = db.getKv("bearer");
     return c ? { valid_until: new Date(c.exp * 1e3).toISOString(), obtained_at: c.obtained_at } : null;
   };
-  const forgetToken = () => db.delKv("bearer");
-  return { token, get, probeFakeKey, tokenInfo, forgetToken };
+  const forgetToken = () => { db.delKv("bearer"); db.delKv("token_fail"); };
+  const tokenFail = () => db.getKv("token_fail") || null;
+  return { token, get, probeFakeKey, tokenInfo, forgetToken, tokenFail };
 }
 
 // src/timestamps.js
@@ -347,6 +365,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
   const sched = () => db.getKv("sched") || { last: {}, backoff_until: null, backoff_step: 0, last_error: null, last_ok_at: null };
   function dueTiers(kind, s, t) {
     if (kind === "manual") return ["fast", "medium", ...s.last.slow ? [] : ["slow"], ...s.last.backfill ? [] : ["backfill"]];
+    if (kind === "scheduled") return ["fast", "medium", ...!s.last.slow || t - Date.parse(s.last.slow) >= TIER_EVERY.slow - 30 * MIN ? ["slow"] : [], ...!s.last.backfill || t - Date.parse(s.last.backfill) >= TIER_EVERY.backfill - 60 * MIN ? ["backfill"] : []];
     return Object.keys(TIER_EVERY).filter((tier) => !s.last[tier] || t - Date.parse(s.last[tier]) >= TIER_EVERY[tier] - 3e4);
   }
   function plan(tiers, today) {
@@ -395,7 +414,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
   async function runOnce(kind = "auto") {
     if (running) return { status: "busy", message: "A sync is already running" };
     const t = now(), s = sched();
-    if (kind !== "manual" && s.backoff_until && Date.parse(s.backoff_until) > t) return { status: "backoff", backoff_until: s.backoff_until };
+    if (kind === "auto" && s.backoff_until && Date.parse(s.backoff_until) > t) return { status: "backoff", backoff_until: s.backoff_until };
     const tiers = dueTiers(kind, s, t);
     if (!tiers.length) return { status: "idle" };
     const runId = db.startRun(kind);
@@ -408,7 +427,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
             await exec(job, ctx);
           } catch (e) {
             if (!(e instanceof GarminError)) throw e;
-            if (e.code === "rate_limited" || e.code === "auth" || e.code === "not_configured" || e.code === "token") {
+            if (e.code === "rate_limited" || e.code === "auth" || e.code === "not_configured" || e.code === "token" || e.code === "token_wait") {
               stopErr = e;
               break;
             }
@@ -421,7 +440,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
             const det = await garmin.get(ACTIVITY_DETAIL(id));
             if (db.upsert("activity_detail", id, null, det, latestMeasurement(det, now()))) ctx.changed++;
           } catch (e) {
-            if (e instanceof GarminError && (e.code === "rate_limited" || e.code === "auth" || e.code === "token")) {
+            if (e instanceof GarminError && (e.code === "rate_limited" || e.code === "auth" || e.code === "token" || e.code === "token_wait")) {
               stopErr = e;
               break;
             }
@@ -433,7 +452,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
       }
       const s2 = sched();
       if (stopErr) {
-        status = stopErr.code === "rate_limited" ? "rate_limited" : stopErr.code === "auth" ? "auth_error" : stopErr.code === "not_configured" ? "not_configured" : "error";
+        status = stopErr.code === "rate_limited" ? "rate_limited" : stopErr.code === "auth" ? "auth_error" : stopErr.code === "not_configured" ? "not_configured" : stopErr.code === "token_wait" ? "waiting" : "error";
         if (status === "rate_limited" || status === "error") {
           const stepMin = stopErr.retryAfterSec ? Math.ceil(stopErr.retryAfterSec / 60) : BACKOFF_STEPS_MIN[Math.min(s2.backoff_step, BACKOFF_STEPS_MIN.length - 1)];
           s2.backoff_until = new Date(now() + stepMin * MIN).toISOString();
@@ -467,7 +486,42 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
       running = null;
     }
   }
+  const slots = cfg2.syncTimes || [];
+  const localHM = (ms) => new Intl.DateTimeFormat("en-GB", { timeZone: cfg2.tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(ms));
+  // The latest slot that has already started today (local time), or null.
+  const dueSlot = (ms) => {
+    const hm = localHM(ms), d = localDate(ms, cfg2.tz);
+    const past = slots.filter((x) => x <= hm);
+    return past.length ? d + " " + past[past.length - 1] : null;
+  };
+  const slotAt = (date, hm) => {
+    // UTC instant of local date+time in cfg2.tz (iterate twice to settle DST offset)
+    let t = Date.parse(date + "T" + hm + ":00Z");
+    for (let i = 0; i < 2; i++) {
+      const [lh, lm] = localHM(t).split(":").map(Number), [h, m] = hm.split(":").map(Number);
+      const ld = localDate(t, cfg2.tz);
+      const diff = (Date.parse(ld + "T00:00:00Z") - Date.parse(date + "T00:00:00Z")) / 6e4 + (lh * 60 + lm) - (h * 60 + m);
+      t -= diff * 6e4;
+    }
+    return t;
+  };
+  function nextSlotAt() {
+    const t = now(), d = localDate(t, cfg2.tz), hm = localHM(t);
+    const today = slots.find((x) => x > hm);
+    return new Date(today ? slotAt(d, today) : slotAt(addDays(d, 1), slots[0])).toISOString();
+  }
+  async function slotTick() {
+    const key = dueSlot(now());
+    if (!key || db.getKv("slot_done") === key) return;
+    // Missed by more than 3 hours (e.g. the server was down): skip it and wait for the next one.
+    const [d, hm] = key.split(" ");
+    db.setKv("slot_done", key);
+    if (now() - slotAt(d, hm) > 3 * 60 * MIN) return;
+    const r = await runOnce("scheduled");
+    log("[sync] slot " + key + " " + r.status);
+  }
   function nextRunAt() {
+    if (slots.length) return nextSlotAt();
     const s = sched(), base = Math.max(now(), s.backoff_until ? Date.parse(s.backoff_until) : 0);
     const last = s.last.fast ? Date.parse(s.last.fast) : null;
     return new Date(last && !s.backoff_until ? Math.max(last + cfg2.syncIntervalMin * MIN, now()) : base).toISOString();
@@ -479,6 +533,14 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
     schedState: sched,
     start() {
       if (timer) return;
+      if (slots.length) {
+        const tick2 = () => slotTick().catch((e) => log("[sync] slot tick failed " + e.message));
+        tick2();
+        timer = setInterval(tick2, MIN);
+        timer.unref?.();
+        log("[sync] fixed times: " + slots.join(", ") + " (" + cfg2.tz + ")");
+        return;
+      }
       const tick = () => runOnce("auto").catch((e) => log("[sync] tick failed " + e.message));
       tick();
       timer = setInterval(tick, cfg2.syncIntervalMin * MIN);
@@ -551,7 +613,7 @@ var SETTINGS_HTML = `<!DOCTYPE html>
 <title>\u05D7\u05D9\u05D1\u05D5\u05E8 Garmin \u2013 \u05D4\u05DE\u05D0\u05DE\u05DF \u05E9\u05DC \u05D0\u05E1\u05E3</title><link rel="stylesheet" href="/settings.css"></head>
 <body><main>
 <h1>\u05D7\u05D9\u05D1\u05D5\u05E8 Garmin Personal API</h1>
-<p class="sub">\u05D4\u05E9\u05E8\u05EA \u05D4\u05D6\u05D4 \u05E9\u05D5\u05DE\u05E8 \u05D0\u05EA \u05D4\u05DE\u05E4\u05EA\u05D7 \u05DE\u05D5\u05E6\u05E4\u05DF, \u05DE\u05D7\u05D3\u05E9 \u05D0\u05EA \u05D4\u05D8\u05D5\u05E7\u05DF \u05DC\u05D1\u05D3 \u05D5\u05DE\u05E1\u05E0\u05DB\u05E8\u05DF \u05DB\u05DC 5 \u05D3\u05E7\u05D5\u05EA, \u05D2\u05DD \u05DB\u05E9\u05D4\u05D0\u05E4\u05DC\u05D9\u05E7\u05E6\u05D9\u05D4 \u05E1\u05D2\u05D5\u05E8\u05D4.</p>
+<p class="sub">\u05D4\u05E9\u05E8\u05EA \u05D4\u05D6\u05D4 \u05E9\u05D5\u05DE\u05E8 \u05D0\u05EA \u05D4\u05DE\u05E4\u05EA\u05D7 \u05DE\u05D5\u05E6\u05E4\u05DF, \u05DE\u05D7\u05D3\u05E9 \u05D0\u05EA \u05D4\u05D8\u05D5\u05E7\u05DF \u05DC\u05D1\u05D3 \u05D5\u05DE\u05E1\u05E0\u05DB\u05E8\u05DF\u0020\u0034\u0020\u05E4\u05E2\u05DE\u05D9\u05DD\u0020\u05D1\u05D9\u05D5\u05DD\u0020\u0028\u0030\u0036\u003A\u0034\u0035\u002C\u0020\u0031\u0031\u003A\u0034\u0035\u002C\u0020\u0031\u0036\u003A\u0034\u0035\u002C\u0020\u0032\u0030\u003A\u0034\u0035\u0029, \u05D2\u05DD \u05DB\u05E9\u05D4\u05D0\u05E4\u05DC\u05D9\u05E7\u05E6\u05D9\u05D4 \u05E1\u05D2\u05D5\u05E8\u05D4.</p>
 <section id="login" hidden><h2>\u05DB\u05E0\u05D9\u05E1\u05D4</h2>
   <form id="loginForm"><label for="pw">\u05E1\u05D9\u05E1\u05DE\u05EA \u05DE\u05E0\u05D4\u05DC</label><input id="pw" type="password" autocomplete="current-password" required><button type="submit">\u05DB\u05E0\u05D9\u05E1\u05D4</button></form><p id="loginMsg" class="msg" role="status"></p></section>
 <section id="panel" hidden>
@@ -640,7 +702,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     }
   };
   const keySource = () => cfg2.envApiKey ? "env" : db.getKv("api_key") ? "settings" : null;
-  const garmin = makeGarmin({ baseUrl: cfg2.garminBaseUrl, getKey, vault, db, timeoutMs: cfg2.requestTimeoutMs, fetchImpl, now });
+  const garmin = makeGarmin({ baseUrl: cfg2.garminBaseUrl, getKey, vault, db, timeoutMs: cfg2.requestTimeoutMs, tokenRetryMin: cfg2.tokenRetryMin, fetchImpl, now });
   const sync = makeSync({ db, garmin, cfg: cfg2, now, log });
   function status() {
     const s = sync.schedState(), meta = db.getKv("api_key");
@@ -652,7 +714,9 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
       key_saved_at: cfg2.envApiKey ? null : meta?.saved_at || null,
       token: garmin.tokenInfo(),
       running: sync.isRunning(),
-      interval_minutes: cfg2.syncIntervalMin,
+      interval_minutes: cfg2.syncTimes.length ? null : cfg2.syncIntervalMin,
+      sync_times: cfg2.syncTimes.length ? cfg2.syncTimes : null,
+      token_last_failure: garmin.tokenFail() ? { at: garmin.tokenFail().at, message: garmin.tokenFail().message } : null,
       last_ok_at: s.last_ok_at,
       next_run_at: sync.nextRunAt(),
       backoff_until: s.backoff_until,
@@ -829,7 +893,7 @@ if (cfg.problems.length) {
   process.exit(1);
 }
 var app = createApp(cfg);
-app.server.listen(cfg.port, () => console.log(`[garmin-sync] listening on :${cfg.port}, sync every ${cfg.syncIntervalMin} min, tz ${cfg.tz}, key ${cfg.envApiKey ? "from env" : "from settings page"}`));
+app.server.listen(cfg.port, () => console.log(`[garmin-sync] listening on :${cfg.port}, sync ${cfg.syncTimes.length ? "at " + cfg.syncTimes.join(",") : "every " + cfg.syncIntervalMin + " min"}, tz ${cfg.tz}, key ${cfg.envApiKey ? "from env" : "from settings page"}`));
 if (cfg.autoStart) app.sync.start();
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => {
   console.log("[garmin-sync] shutting down");
