@@ -180,8 +180,8 @@ var ENDPOINTS = [
   { id: "daily_summaries", he: "\u05E1\u05D9\u05DB\u05D5\u05DD \u05D9\u05D5\u05DE\u05D9", kind: "range", tier: "fast", path: () => "/usersummary-service/v2/dailysummaries", params: (s, e) => ({ startDate: s, endDate: e }) },
   { id: "heart_rate", he: "\u05D3\u05D5\u05E4\u05E7 \u05DC\u05D0\u05D5\u05E8\u05DA \u05D4\u05D9\u05D5\u05DD", kind: "day", tier: "fast", path: () => "/wellness-service/wellness/dailyHeartRate", params: (d) => ({ date: d }) },
   { id: "body_battery", he: "Body Battery", kind: "range", tier: "fast", path: () => "/wellness-service/wellness/bodyBattery/reports/daily", params: (s, e) => ({ startDate: s, endDate: e }) },
-  { id: "stress", he: "\u05E1\u05D8\u05E8\u05E1", kind: "range", tier: "fast", path: (s, e) => `/usersummary-service/stats/stress/daily/${s}/${e}` },
-  { id: "steps", he: "\u05E6\u05E2\u05D3\u05D9\u05DD", kind: "range", tier: "fast", path: (s, e) => `/usersummary-service/stats/steps/daily/${s}/${e}` },
+  { id: "stress", he: "\u05E1\u05D8\u05E8\u05E1", kind: "range", tier: "fast", maxDays: 28, path: (s, e) => `/usersummary-service/stats/stress/daily/${s}/${e}` },
+  { id: "steps", he: "\u05E6\u05E2\u05D3\u05D9\u05DD", kind: "range", tier: "fast", maxDays: 28, path: (s, e) => `/usersummary-service/stats/steps/daily/${s}/${e}` },
   { id: "activities", he: "\u05D0\u05D9\u05DE\u05D5\u05E0\u05D9\u05DD", kind: "list", tier: "fast", path: () => "/activitylist-service/activities/search/activities", params: (s, e) => ({ start: 0, limit: 20, startDate: s, endDate: e }) },
   { id: "sleep", he: "\u05E9\u05D9\u05E0\u05D4", kind: "day", tier: "medium", path: () => "/sleep-service/sleep/dailySleep", params: (d) => ({ date: d }) },
   { id: "hrv", he: "HRV", kind: "day", tier: "medium", path: (d) => `/hrv-service/hrv/${d}` },
@@ -372,7 +372,14 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
     const yday = addDays(today, -1), jobs = [];
     for (const ep of ENDPOINTS) {
       if (tiers.includes("backfill")) {
-        if (ep.kind === "range" || ep.kind === "list") jobs.push({ ep, s: addDays(today, -30), e: today });
+        if (ep.kind === "range" && ep.maxDays) {
+          // Garmin rejects these stats ranges (HTTP 400) when they span more than maxDays days, so split the 31 days into chunks.
+          for (let end = today, start; end >= addDays(today, -30); end = addDays(start, -1)) {
+            start = addDays(end, -(ep.maxDays - 1));
+            if (start < addDays(today, -30)) start = addDays(today, -30);
+            jobs.push({ ep, s: start, e: end });
+          }
+        } else if (ep.kind === "range" || ep.kind === "list") jobs.push({ ep, s: addDays(today, -30), e: today });
         if (ep.kind === "day") for (let i = 7; i >= 0; i--) jobs.push({ ep, d: addDays(today, -i) });
         if (ep.kind === "none") jobs.push({ ep });
         continue;
