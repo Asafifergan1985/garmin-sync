@@ -36,6 +36,7 @@ function loadConfig(env = process.env) {
 
 // src/app.js
 import http2 from "node:http";
+import net from "node:net";
 import { randomBytes as randomBytes2 } from "node:crypto";
 
 // src/crypto.js
@@ -775,6 +776,10 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     return !!cfg2.apiToken && h.startsWith("Bearer ") && safeEqual(h.slice(7), cfg2.apiToken);
   };
   const clientIp = (req) => {
+    for (const h of ["cf-connecting-ip", "true-client-ip"]) {
+      const v = String(req.headers[h] || "").trim();
+      if (v && net.isIP(v)) return v;
+    }
     const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((s) => s.trim()).filter(Boolean);
     return xff.length ? xff[xff.length - 1] : req.socket.remoteAddress || "?";
   };
