@@ -781,7 +781,12 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     const h = req.headers.authorization || "";
     return !!cfg2.apiToken && h.startsWith("Bearer ") && safeEqual(h.slice(7), cfg2.apiToken);
   };
+  const clientIp = (req) => {
+    const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((s) => s.trim()).filter(Boolean);
+    return xff.length ? xff[xff.length - 1] : req.socket.remoteAddress || "?";
+  };
   const throttled = (ip) => {
+    if (attempts.size > 5e3) for (const [k, v] of attempts) if (!v.some((t) => now() - t < 15 * 6e4)) attempts.delete(k);
     const a = (attempts.get(ip) || []).filter((t) => now() - t < 15 * 6e4);
     attempts.set(ip, a);
     return a.length >= 5;
@@ -791,7 +796,8 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
     "Cache-Control": "no-store",
-    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ...cfg2.cookieSecure ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" } : {}
   };
   const send = (res, code, body, type = "application/json; charset=utf-8", extra = {}) => {
     res.writeHead(code, { ...SEC, "Content-Type": type, ...extra });
@@ -839,7 +845,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
         return send(res, 200, out);
       }
       if (p === "/api/login" && m === "POST") {
-        const ip = req.socket.remoteAddress || "?";
+        const ip = clientIp(req);
         if (throttled(ip)) return send(res, 429, { error: "\u05D9\u05D5\u05EA\u05E8 \u05DE\u05D3\u05D9 \u05E0\u05D9\u05E1\u05D9\u05D5\u05E0\u05D5\u05EA. \u05E0\u05E1\u05D4 \u05E9\u05D5\u05D1 \u05D1\u05E2\u05D5\u05D3 15 \u05D3\u05E7\u05D5\u05EA." });
         if (!jsonOnly(req)) return send(res, 415, { error: "json only" });
         const { password } = await readJson(req);
