@@ -55,9 +55,17 @@ if (DSN) {
 }
 
 // Report an error the app catches and handles itself (it would otherwise only reach the log).
+const lastReport = new Map();
+const REPORT_EVERY_MS = 15 * 60 * 1000; // a tick that keeps failing sends the same error at most every 15 minutes
+
 export function report(error, context = {}) {
   if (!enabled) return;
   try {
+    const key = JSON.stringify([context, error?.name, String(error?.message ?? error).slice(0, 120)]);
+    const now = Date.now();
+    if (now - (lastReport.get(key) ?? -Infinity) < REPORT_EVERY_MS) return;
+    if (lastReport.size > 500) lastReport.clear();
+    lastReport.set(key, now);
     Sentry.withScope((scope) => {
       for (const [k, v] of Object.entries(context)) scope.setTag(k, String(v));
       Sentry.captureException(error);
