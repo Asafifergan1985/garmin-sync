@@ -35,6 +35,7 @@ function loadConfig(env = process.env) {
 }
 
 // src/app.js
+import { report } from "./instrument.mjs";
 import http2 from "node:http";
 import net from "node:net";
 import { randomBytes as randomBytes2 } from "node:crypto";
@@ -460,6 +461,7 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
           s2.backoff_step = Math.min(s2.backoff_step + 1, BACKOFF_STEPS_MIN.length);
         }
         s2.last_error = { at: (/* @__PURE__ */ new Date()).toISOString(), status, message: stopErr.message };
+        if (status === "error" || status === "auth_error") report(stopErr, { area: "sync", status, kind });
       } else {
         if (ctx.errors.length) {
           status = "partial";
@@ -535,14 +537,14 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
     start() {
       if (timer) return;
       if (slots.length) {
-        const tick2 = () => slotTick().catch((e) => log("[sync] slot tick failed " + e.message));
+        const tick2 = () => slotTick().catch((e) => { report(e, { area: "sync" }); log("[sync] slot tick failed " + e.message); });
         tick2();
         timer = setInterval(tick2, MIN);
         timer.unref?.();
         log("[sync] fixed times: " + slots.join(", ") + " (" + cfg2.tz + ")");
         return;
       }
-      const tick = () => runOnce("auto").catch((e) => log("[sync] tick failed " + e.message));
+      const tick = () => runOnce("auto").catch((e) => { report(e, { area: "sync" }); log("[sync] tick failed " + e.message); });
       tick();
       timer = setInterval(tick, cfg2.syncIntervalMin * MIN);
       timer.unref?.();
@@ -886,6 +888,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
       if (p === "/api/settings/test" && m === "POST") return send(res, 200, await testConn());
       return send(res, 404, { error: "not found" });
     } catch (e) {
+      if (typeof e.code !== "number") report(e, { area: "http" });
       log("[http] " + (e.code || "") + " " + e.message);
       return send(res, typeof e.code === "number" ? e.code : 500, { error: typeof e.code === "number" ? e.message : "internal error" });
     }
