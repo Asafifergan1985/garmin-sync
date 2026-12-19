@@ -21,3 +21,5 @@ services:
         value: Asia/Jerusalem
       - key: SYNC_INTERVAL_MINUTES
         value: "5"
+      - key: SENTRY_DSN
+        sync: false            # error monitoring (Sentry project garmin-sync); empty = off
