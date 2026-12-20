@@ -23,3 +23,7 @@ services:
         value: "5"
       - key: SENTRY_DSN
         sync: false            # error monitoring (Sentry project garmin-sync); empty = off
+      - key: NUTRI_INGEST_URL
+        sync: false            # optional: https://<NUTRI API host>/api/ingest/garmin/activities; empty = off
+      - key: NUTRI_INGEST_KEY
+        sync: false            # optional: the sync key created in NUTRI LIFE AI (Health sync, Garmin); empty = off
