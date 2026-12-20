@@ -1,14 +1,14 @@
 // Error monitoring with Sentry: errors, traces and logs. Loaded first with `node --import ./instrument.mjs`.
 // Off unless SENTRY_DSN is set. This service holds Garmin health data and secrets, so:
 // no request or response bodies, cookies, query strings or user identity are collected, and the values of
-// MCP_TOKEN, ADMIN_PASSWORD, ENCRYPTION_KEY, API_TOKEN and GARMIN_PERSONAL_API_KEY are cut from anything sent
+// MCP_TOKEN, ADMIN_PASSWORD, ENCRYPTION_KEY, API_TOKEN, GARMIN_PERSONAL_API_KEY and NUTRI_INGEST_KEY are cut from anything sent
 // (the connector URL carries MCP_TOKEN in its path).
 import * as Sentry from "@sentry/node";
 
 const env = process.env;
 const DSN = (env.SENTRY_DSN || "").trim();
 
-const secrets = [env.MCP_TOKEN, env.ADMIN_PASSWORD, env.ENCRYPTION_KEY, env.API_TOKEN, env.GARMIN_PERSONAL_API_KEY]
+const secrets = [env.MCP_TOKEN, env.ADMIN_PASSWORD, env.ENCRYPTION_KEY, env.API_TOKEN, env.GARMIN_PERSONAL_API_KEY, env.NUTRI_INGEST_KEY]
   .map((s) => (s || "").trim())
   .filter((s) => s.length >= 8)
   // the connector path uses a URL-safe form of MCP_TOKEN (see createApp)

@@ -23,6 +23,9 @@ function loadConfig(env = process.env) {
     // Minimum minutes between token requests after a failed one (protects Garmin's token quota)
     tokenRetryMin: Math.max(5, num(env.TOKEN_RETRY_MINUTES, 20)),
     autoStart: env.SYNC_AUTOSTART !== "false",
+    // Optional: send finished workouts to NUTRI LIFE AI after each sync. Both empty = off.
+    nutriIngestUrl: (env.NUTRI_INGEST_URL || "").trim() || null,
+    nutriIngestKey: (env.NUTRI_INGEST_KEY || "").trim() || null,
     requestTimeoutMs: num(env.GARMIN_TIMEOUT_MS, 3e4)
   };
   const problems = [];
@@ -30,6 +33,17 @@ function loadConfig(env = process.env) {
   if (cfg2.encryptionKey && Buffer.from(cfg2.encryptionKey, "base64").length !== 32) problems.push("ENCRYPTION_KEY must be 32 bytes, base64 encoded");
   if (!cfg2.encryptionKey) problems.push("ENCRYPTION_KEY is required (generate: openssl rand -base64 32)");
   if (cfg2.mcpToken && cfg2.mcpToken.length < 32) problems.push("MCP_TOKEN must be at least 32 characters");
+  // A wrong NUTRI setting only turns the NUTRI push off (shown in /api/status); it never stops the Garmin sync.
+  const nutriProblems = [];
+  if (!!cfg2.nutriIngestUrl !== !!cfg2.nutriIngestKey) nutriProblems.push("NUTRI_INGEST_URL and NUTRI_INGEST_KEY must be set together (or both left empty)");
+  if (cfg2.nutriIngestUrl) {
+    let u = null;
+    try { u = new URL(cfg2.nutriIngestUrl); } catch { /* reported below */ }
+    const local = u && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+    if (!u || !(u.protocol === "https:" || (u.protocol === "http:" && local))) nutriProblems.push("NUTRI_INGEST_URL must be a full https:// address");
+  }
+  if (cfg2.nutriIngestKey && !cfg2.nutriIngestKey.startsWith("nl_ing_")) nutriProblems.push("NUTRI_INGEST_KEY must be the key created in NUTRI LIFE AI (starts with nl_ing_)");
+  cfg2.nutriProblems = nutriProblems;
   cfg2.problems = problems;
   return cfg2;
 }
@@ -362,7 +376,7 @@ var addDays = (d, n) => {
   return x.toISOString().slice(0, 10);
 };
 function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
-} }) {
+}, afterRun = null }) {
   let running = null, timer = null;
   const sched = () => db.getKv("sched") || { last: {}, backoff_until: null, backoff_step: 0, last_error: null, last_ok_at: null };
   function dueTiers(kind, s, t) {
@@ -488,6 +502,9 @@ function makeSync({ db, garmin, cfg: cfg2, now = () => Date.now(), log = () => {
       db.setKv("sched", s2);
       db.finishRun(runId, status, ctx.requests, ctx.changed, stopErr ? stopErr.message : ctx.errors.join(" | ") || null);
       log(`[sync] ${kind} ${status} requests=${ctx.requests} changed=${ctx.changed}`);
+      // e.g. send new workouts to NUTRI; runs in the background and never changes this sync's result
+      if (afterRun) Promise.resolve().then(() => afterRun({ kind, status, newActivities: ctx.newActivities.length })).catch(() => {
+      });
       return { status, tiers, requests: ctx.requests, changed: ctx.changed, new_activities: ctx.newActivities.length, errors: ctx.errors.slice(0, 5), error: stopErr ? stopErr.message : null };
     })();
     try {
@@ -696,8 +713,96 @@ $('#logout').addEventListener('click', async () => { await api('/api/logout', { 
 load(); setInterval(() => { if (!$('#panel').hidden) load(); }, 60000);
 })();`;
 
+// src/nutri.js
+// Sends finished workouts to NUTRI LIFE AI (POST /api/ingest/garmin/activities) after a sync that brought new
+// activities, and retries on the next sync if a send failed. Only the fields NUTRI uses are sent (no name, no GPS,
+// no profile pictures). NUTRI de-duplicates by activityId, so sending an activity twice is harmless.
+var NUTRI_DAYS = 14;
+var NUTRI_FIELDS = ["activityId", "startTimeLocal", "duration", "distance", "averageHR", "maxHR", "calories"];
+function nutriActivity(a) {
+  const out = {};
+  for (const k of NUTRI_FIELDS) if (a && a[k] !== void 0 && a[k] !== null) out[k] = a[k];
+  if (a?.activityType?.typeKey) out.activityType = { typeKey: String(a.activityType.typeKey) };
+  return out;
+}
+function makeNutriPush({ db, cfg: cfg2, fetchImpl = globalThis.fetch, now = () => Date.now(), log = () => {
+}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), retryDelaysMs = [5e3, 2e4, 6e4], timeoutMs = 3e4 }) {
+  const problems = cfg2.nutriProblems || [];
+  const enabled = !!(cfg2.nutriIngestUrl && cfg2.nutriIngestKey) && !problems.length;
+  if (problems.length) log("[nutri] push is off: " + problems.join("; "));
+  const state = () => db.getKv("nutri_push") || { last_ok_at: null, last_error: null, pending: true, last_result: null };
+  let busy = false;
+  async function postOnce(body) {
+    const res = await fetchImpl(cfg2.nutriIngestUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg2.nutriIngestKey}`, "User-Agent": "garmin-personal-sync/1.0" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data };
+  }
+  async function push({ force = false } = {}) {
+    if (!enabled) return { status: "off" };
+    if (busy) return { status: "busy" };
+    const st = state();
+    if (!force && !st.pending) return { status: "nothing_new" };
+    busy = true;
+    try {
+      const from = localDate(now() - NUTRI_DAYS * 24 * 60 * MIN, cfg2.tz);
+      const activities = db.records({ endpoint: "activities", from, limit: 200 }).map((r) => nutriActivity(r.payload)).filter((a) => a.activityId !== void 0);
+      let last = null, error = null;
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        try {
+          last = await postOnce({ activities });
+          // NUTRI's free server sleeps when idle and answers 502/503/504 while it wakes up: wait and try again
+          if (![429, 502, 503, 504].includes(last.status)) break;
+          error = `HTTP ${last.status}`;
+        } catch (e) {
+          last = null;
+          error = e?.name === "TimeoutError" ? "timeout" : "network error";
+        }
+        if (attempt < retryDelaysMs.length) await sleep(retryDelaysMs[attempt]);
+      }
+      const at = new Date(now()).toISOString();
+      if (last && last.status === 200) {
+        const d = last.data || {};
+        const result = { sent: activities.length, added: d.workouts_added ?? null, already: d.already_imported ?? null, other_device: d.duplicates_other_device ?? null, skipped: d.skipped_invalid ?? null };
+        db.setKv("nutri_push", { ...st, pending: false, last_ok_at: at, last_error: null, last_result: result });
+        log(`[nutri] sent ${result.sent} activities: added=${result.added} already=${result.already} other_device=${result.other_device}`);
+        return { status: "ok", ...result };
+      }
+      const msg = last ? `HTTP ${last.status}` + (last.status === 401 ? " (key not accepted: create a new key in NUTRI and update NUTRI_INGEST_KEY)" : last.status === 403 ? " (health data consent is off in NUTRI)" : "") : error || "failed";
+      db.setKv("nutri_push", { ...st, pending: true, last_error: { at, message: msg } });
+      log(`[nutri] send failed: ${msg}`);
+      report(new Error(`NUTRI push failed: ${msg}`), { area: "nutri_push" });
+      return { status: "error", error: msg };
+    } finally {
+      busy = false;
+    }
+  }
+  async function afterRun({ status, newActivities }) {
+    if (!enabled || status === "busy" || status === "idle") return;
+    if (newActivities > 0) db.setKv("nutri_push", { ...state(), pending: true });
+    return push();
+  }
+  function info() {
+    if (!enabled) return problems.length ? { enabled: false, problems } : { enabled: false };
+    const st = state();
+    let host = null;
+    try { host = new URL(cfg2.nutriIngestUrl).host; } catch { /* checked in loadConfig */ }
+    return { enabled: true, host, pending: !!st.pending, last_ok_at: st.last_ok_at, last_error: st.last_error, last_result: st.last_result };
+  }
+  return { enabled, push, afterRun, info };
+}
+
 // src/app.js
-function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log = console.log } = {}) {
+function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log = console.log, nutriFetch = globalThis.fetch, nutriOpts = {} } = {}) {
   if (cfg2.problems?.length) throw new Error("Configuration problems: " + cfg2.problems.join("; "));
   const db = openDb(cfg2.dbPath);
   const vault = makeVault(cfg2.encryptionKey);
@@ -713,7 +818,8 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
   };
   const keySource = () => cfg2.envApiKey ? "env" : db.getKv("api_key") ? "settings" : null;
   const garmin = makeGarmin({ baseUrl: cfg2.garminBaseUrl, getKey, vault, db, timeoutMs: cfg2.requestTimeoutMs, tokenRetryMin: cfg2.tokenRetryMin, fetchImpl, now });
-  const sync = makeSync({ db, garmin, cfg: cfg2, now, log });
+  const nutri = makeNutriPush({ db, cfg: cfg2, fetchImpl: nutriFetch, now, log, ...nutriOpts });
+  const sync = makeSync({ db, garmin, cfg: cfg2, now, log, afterRun: nutri.afterRun });
   function status() {
     const s = sync.schedState(), meta = db.getKv("api_key");
     const names = Object.fromEntries(ENDPOINTS.map((e) => [e.id, e.he]));
@@ -732,6 +838,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
       backoff_until: s.backoff_until,
       last_error: s.last_error,
       timezone: cfg2.tz,
+      nutri: nutri.info(),
       endpoints: db.endpointStats().map((r) => ({ ...r, name_he: names[r.endpoint] || (r.endpoint === "activity_detail" ? "\u05E4\u05E8\u05D8\u05D9 \u05D0\u05D9\u05DE\u05D5\u05DF" : r.endpoint) })),
       recent_runs: db.lastRuns(10)
     };
@@ -900,7 +1007,7 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
       return send(res, typeof e.code === "number" ? e.code : 500, { error: typeof e.code === "number" ? e.message : "internal error" });
     }
   });
-  return { server, db, sync, garmin, status, close: () => {
+  return { server, db, sync, garmin, nutri, status, close: () => {
     sync.stop();
     server.close();
     db.close();
