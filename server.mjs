@@ -15,6 +15,8 @@ function loadConfig(env = process.env) {
     // Bearer token for /api/* from other services
     mcpToken: env.MCP_TOKEN || null,
     // secret path segment for the Claude connector: /mcp/<MCP_TOKEN>
+    backupToken: env.BACKUP_TOKEN || null,
+    // secret of the daily backup job: POST /api/internal/backup (unset or under 32 characters = closed)
     cookieSecure: env.COOKIE_SECURE !== "false",
     syncIntervalMin: Math.max(5, num(env.SYNC_INTERVAL_MINUTES, 5)),
     // never faster than 5 minutes; used only when SYNC_TIMES is empty
@@ -36,6 +38,7 @@ function loadConfig(env = process.env) {
 
 // src/app.js
 import { report } from "./instrument.mjs";
+import { createBackup } from "./backup.mjs";
 import http2 from "node:http";
 import net from "node:net";
 import { randomBytes as randomBytes2 } from "node:crypto";
@@ -868,6 +871,13 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
         return send(res, 200, { ok: true }, "application/json", { "Set-Cookie": "gs_sid=; Max-Age=0; Path=/" });
       }
       if (!p.startsWith("/api/")) return send(res, 404, { error: "not found" });
+      if (p === "/api/internal/backup" && m === "POST") {
+        const t = cfg2.backupToken;
+        if (!t || t.length < 32 || !safeEqual(String(req.headers["x-backup-token"] || ""), t)) return send(res, 401, { error: "unauthorized" });
+        const b = createBackup(cfg2.dbPath, cfg2.encryptionKey);
+        const stamp = new Date(now()).toISOString().slice(0, 16).replace("T", "_").replace(":", "");
+        return send(res, 200, b.blob, "application/octet-stream", { "Content-Disposition": `attachment; filename="garmin-sync_${stamp}.backup"`, "X-Backup-Sha256": b.sha256, "X-Backup-Rows": String(b.manifest.rows) });
+      }
       const admin = isAdmin(req), api = isApi(req);
       if (!admin && !api) return send(res, 401, { error: "\u05E6\u05E8\u05D9\u05DA \u05DC\u05D4\u05EA\u05D7\u05D1\u05E8" });
       if (m === "POST" && !jsonOnly(req)) return send(res, 415, { error: "json only" });

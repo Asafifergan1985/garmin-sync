@@ -17,6 +17,8 @@ services:
         generateValue: true    # Render creates a random 256-bit key; nobody needs to see it
       - key: MCP_TOKEN
         generateValue: true    # secret part of the connector URL; shown in /settings after login
+      - key: BACKUP_TOKEN
+        generateValue: true    # secret of the daily backup job; the backup itself is encrypted with ENCRYPTION_KEY
       - key: TZ_NAME
         value: Asia/Jerusalem
       - key: SYNC_INTERVAL_MINUTES
