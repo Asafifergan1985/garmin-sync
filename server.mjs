@@ -798,6 +798,19 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     attempts.set(ip, a);
     return a.length >= 5;
   };
+  // Requests per minute for each visitor (in memory, one instance). The settings page asks for the status once a minute.
+  const RATE = { all: 120, mcp: 120, sync: 6 };
+  const hits = /* @__PURE__ */ new Map();
+  const rateWait = (bucket, ip) => {
+    const t = now(), k = bucket + " " + ip;
+    if (hits.size > 5e3) for (const [key, v] of hits) if (t - v[v.length - 1] >= 6e4) hits.delete(key);
+    if (hits.size > 2e4) hits.clear();
+    const a = (hits.get(k) || []).filter((x) => t - x < 6e4);
+    if (a.length >= RATE[bucket]) return Math.max(1, Math.ceil((a[0] + 6e4 - t) / 1e3));
+    a.push(t);
+    hits.set(k, a);
+    return 0;
+  };
   const SEC = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -836,6 +849,9 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
     const p = url.pathname, m = req.method;
     try {
       if (p === "/healthz") return send(res, 200, { ok: true });
+      const ip = clientIp(req);
+      const wait = rateWait(p.startsWith("/mcp/") ? "mcp" : "all", ip) || (m === "POST" && (p === "/api/sync" || p === "/api/settings/test") ? rateWait("sync", ip) : 0);
+      if (wait) return send(res, 429, { error: `יותר מדי בקשות. אפשר לנסות שוב בעוד ${wait} שניות.` }, "application/json; charset=utf-8", { "Retry-After": String(wait) });
       if (p === "/") return send(res, 302, "", "text/plain", { Location: "/settings" });
       if (p === "/settings" && m === "GET") return send(res, 200, SETTINGS_HTML, "text/html; charset=utf-8");
       if (p === "/settings.js") return send(res, 200, SETTINGS_JS, "text/javascript; charset=utf-8");
@@ -852,7 +868,6 @@ function createApp(cfg2, { fetchImpl = plainFetch, now = () => Date.now(), log =
         return send(res, 200, out);
       }
       if (p === "/api/login" && m === "POST") {
-        const ip = clientIp(req);
         if (throttled(ip)) return send(res, 429, { error: "\u05D9\u05D5\u05EA\u05E8 \u05DE\u05D3\u05D9 \u05E0\u05D9\u05E1\u05D9\u05D5\u05E0\u05D5\u05EA. \u05E0\u05E1\u05D4 \u05E9\u05D5\u05D1 \u05D1\u05E2\u05D5\u05D3 15 \u05D3\u05E7\u05D5\u05EA." });
         if (!jsonOnly(req)) return send(res, 415, { error: "json only" });
         const { password } = await readJson(req);
